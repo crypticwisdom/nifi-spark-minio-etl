@@ -1,0 +1,4 @@
+data/dead-letter/*
+!data/dead-letter/.gitkeep
+__pycache__/
+*.pyc
