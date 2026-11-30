@@ -1,527 +1,213 @@
-# 📘 ETL Pipeline Documentation
-## Apache NiFi → MinIO → Apache Spark (Dockerized)
+# NiFi → MinIO → Spark: a Local Lakehouse ETL
 
-A fully containerized ETL pipeline demonstrating production-grade data engineering practices with clean separation of concerns across ingestion, storage, and processing layers.
+![Apache NiFi](https://img.shields.io/badge/Apache%20NiFi-1.23-728E9B)
+![MinIO](https://img.shields.io/badge/MinIO-S3%20compatible-C72E49?logo=minio&logoColor=white)
+![Apache Spark](https://img.shields.io/badge/Apache%20Spark-3.4-E25A1C?logo=apachespark&logoColor=white)
+![Delta Lake](https://img.shields.io/badge/Delta%20Lake-2.4-00ADD4)
+![Docker Compose](https://img.shields.io/badge/Docker%20Compose-one%20command-2496ED?logo=docker&logoColor=white)
+
+A containerised **lakehouse ETL pipeline** with a raw zone and a clean zone on S3-compatible object storage:
+
+- **Apache NiFi** picks up CSV files, converts them to compressed **Parquet** and lands them in the MinIO **raw zone**, partitioned by ingest date.
+- A **Spark** job on a standalone cluster cleans, types, deduplicates and enriches the data, then writes **Delta Lake** tables to the **clean zone**: a record-level table and a BI-ready aggregate.
+
+Everything (object store, buckets, NiFi flow, Spark cluster and the job) is set up as code and runs with **one command**.
+
+<p align="center">
+  <img src="docs/nifi-flow.png" alt="NiFi flow: list, fetch, CSV to Parquet, upload to MinIO, with dead-letter handling" width="100%"/>
+</p>
 
 ---
 
-## 📑 Table of Contents
+## ⚡ Run it
 
-1. [Overview](#overview)
-2. [Architecture](#architecture)
-3. [Prerequisites](#prerequisites)
-4. [Quick Start](#quick-start)
-5. [Detailed Setup Guide](#detailed-setup-guide)
-6. [NiFi Configuration](#nifi-configuration)
-7. [Spark Processing](#spark-processing)
-8. [Project Structure](#project-structure)
-9. [Troubleshooting](#troubleshooting)
+**Requirements:** Docker with Compose v2, about 6 GB of RAM for Docker, and internet access for the first build.
 
----
-
-## 🎯 Overview
-
-This project implements a complete ETL pipeline that:
-- Ingests CSV files using Apache NiFi
-- Converts CSV to Parquet format
-- Stores data in MinIO (S3-compatible object storage)
-- Processes and transforms data using Apache Spark
-
-**Data Flow:**
-```
-CSV Files → NiFi → MinIO (raw-zone/) → Spark → MinIO (clean-zone/)
+```bash
+git clone https://github.com/crypticwisdom/nifi-spark-minio-etl.git && cd nifi-spark-minio-etl
+docker compose up -d --build
 ```
 
-### Technology Stack
+The first build takes a few minutes because MinIO is compiled from source (see [why](#-design-choices)). After that, a full run from cold start to Delta tables takes **about 75 seconds**:
 
-| Component | Purpose | Why Chosen |
-|-----------|---------|------------|
-| **Apache NiFi** | Data ingestion & transformation | Visual development, automatic file detection, provenance tracking, S3 compatibility |
-| **MinIO** | Object storage (Data Lake) | S3-compatible, runs locally, ideal for data lake patterns |
-| **Apache Spark** | Data processing & ETL | Large-scale capability, Parquet optimization, distributed processing |
-| **Parquet** | Storage format | Columnar storage, highly compressed, schema-aware, analytics-optimized |
-| **Docker** | Containerization | Reproducible environment, easy deployment |
+1. `minio-init` creates the `raw-zone` and `clean-zone` buckets.
+2. `flow-deployer` builds and starts the NiFi flow through NiFi's REST API.
+3. NiFi converts `data/input/financial_risk_assessment.csv` (15,000 rows) to Parquet and uploads it to `raw-zone/financial_risk/ingest_date=YYYY-MM-DD/`.
+4. `spark-job` waits for the raw data, then writes the `loans` and `risk_summary_by_purpose` Delta tables to `clean-zone`.
 
-### Dataset
+```bash
+docker compose logs -f spark-job    # watch the Spark job
+```
 
-The pipeline processes **transactional credit-risk data** containing:
-- Demographics: Age, Gender, Marital Status
-- Financial Metrics: Income, Assets, Credit Score
-- Loan Attributes: Amount, Purpose, Employment Status
-- Behavior: Payment History, Defaults, Risk Rating
+| UI | URL | Login |
+|---|---|---|
+| NiFi | http://localhost:8080/nifi | none |
+| MinIO console | http://localhost:9001 | `minioadmin` / `minioadmin` |
+| Spark master | http://localhost:8081 | none |
+
+**Re-run the Spark job** (for example after adding a CSV to `data/input/`):
+
+```bash
+docker compose up spark-job
+```
+
+**Skip NiFi** and read the CSV directly:
+
+```bash
+docker compose run --rm spark-job /opt/spark/bin/spark-submit \
+  --master spark://spark-master:7077 --conf spark.jars.ivy=/tmp/.ivy \
+  /opt/spark/work-dir/processor.py --source csv
+```
+
+**Tear down:**
+
+```bash
+docker compose down -v
+```
+
+<p align="center">
+  <img src="docs/spark-job.png" alt="Spark job output: rows read, Delta tables written, sample rows and the summary table" width="100%"/>
+</p>
+
+<p align="center">
+  <img src="docs/minio-clean-zone.png" alt="MinIO console showing the clean-zone Delta tables" width="49%"/>
+  <img src="docs/spark-ui.png" alt="Spark master UI with the finished application" width="49%"/>
+</p>
 
 ---
 
 ## 🏗️ Architecture
 
-```
-┌─────────────┐      ┌──────────┐      ┌─────────────┐
-│   CSV Files │ ───► │  Apache  │ ───► │    MinIO    │
-│  (./data/)  │      │   NiFi   │      │ (raw-zone)  │
-└─────────────┘      └──────────┘      └─────────────┘
-                                               │
-                                               ▼
-                                        ┌─────────────┐
-                                        │   Apache    │
-                                        │   Spark     │
-                                        └─────────────┘
-                                               │
-                                               ▼
-                                        ┌─────────────┐
-                                        │    MinIO    │
-                                        │(clean-zone) │
-                                        └─────────────┘
+```mermaid
+flowchart LR
+    CSV[/"data/input/*.csv<br/>(landing zone)"/]
+
+    subgraph NIFI["Apache NiFi · csv-to-raw-zone"]
+        L["ListFile<br/>stateful, every 10 s"] --> F[FetchFile]
+        F --> C["ConvertRecord<br/>CSV → Parquet (snappy)"]
+        C --> S3["PutS3Object"]
+        F & C & S3 -. failure .-> DLQ["PutFile → data/dead-letter"]
+    end
+
+    subgraph LAKE["MinIO (S3 API)"]
+        RAW[("raw-zone<br/>financial_risk/ingest_date=…/*.parquet")]
+        CLEAN[("clean-zone<br/>Delta tables")]
+    end
+
+    subgraph SPARK["Spark 3.4 standalone cluster"]
+        J["processor.py<br/>normalise · type · dedupe<br/>impute · enrich"]
+    end
+
+    CSV --> L
+    S3 --> RAW
+    RAW --> J
+    J --> T1["loans<br/>(partitioned by risk_rating)"]
+    J --> T2["risk_summary_by_purpose"]
+    T1 & T2 --> CLEAN
+    CLEAN --> BI["BI / ML / SQL<br/>(Trino, DuckDB, Spark SQL…)"]
 ```
 
-**Component Responsibilities:**
-- **NiFi**: File detection, format conversion, data ingestion
-- **MinIO**: Persistent object storage with bucket organization
-- **Spark**: Data cleaning, normalization, transformation
+| Service | Role |
+|---|---|
+| `minio` | S3-compatible object store for the data lake. API on `:9000`, console on `:9001`. |
+| `minio-init` | Creates the buckets idempotently with `mc mb --ignore-existing`. |
+| `nifi` | Ingestion. `data/input` is mounted **read-only**, so source files are never changed. |
+| `flow-deployer` | `scripts/deploy_flow.py` builds, enables and starts the NiFi flow through the REST API. Safe to re-run. |
+| `spark-master`, `spark-worker` | Spark standalone cluster. |
+| `spark-job` | `spark-scripts/processor.py` runs once and exits. Use `docker compose up spark-job` to run it again. |
+
+### What the Spark job does
+
+| Step | Detail |
+|---|---|
+| **Normalise names** | `Credit Score`, `Credit_Score` and `credit score` all become `credit_score`. NiFi's Avro-based Parquet writer replaces spaces with `_`, so this step makes the job work the same on NiFi output and on raw CSV. |
+| **Type and standardise** | Cast numeric columns to `double`. Trim and lower-case categorical values and snake_case them (`Port Elizabeth` → `port_elizabeth`). |
+| **Deduplicate** | Drop exact duplicate records, for example the same file landed twice. |
+| **Measure, then impute** | Record `missing_value_count` per row **before** filling gaps. Then fill numeric gaps with the column **median** and categorical gaps with `unknown`. |
+| **Enrich** | Add `risk_rating_score` (low=1, medium=2, high=3), `loan_to_income` and `processed_at`. |
+| **Write** | `clean-zone/loans`: Delta, partitioned by `risk_rating`, one file per partition. `clean-zone/risk_summary_by_purpose`: Delta, 12-row aggregate. |
+
+**Verified on the sample data:** 15,000 rows in and 15,000 rows out. **9,284 rows (62%) had at least one missing numeric value**, which is why the imputation strategy matters (see below).
 
 ---
 
-## ✅ Prerequisites
+## 🧠 Design choices
 
-Before starting, ensure you have:
+**Raw and clean zones (medallion-style).** The raw zone keeps an exact, replayable copy of what arrived, as typed Parquet partitioned by ingest date. The clean zone holds business-ready tables. If the cleaning logic changes, rebuild the clean zone from raw. You never need to go back to the source system.
 
-- **Docker Desktop** (or Docker Engine)
-- **Docker Compose** v2.0+
-- **Minimum 4GB RAM** allocated to Docker
-- **10GB free disk space** (for images and data)
-- **Stable internet connection** (for downloading images and JARs)
+**Parquet at the edge, Delta in the clean zone.** NiFi writes Parquet because it is columnar and typed: 2.04 MB of CSV becomes 441 KB of snappy Parquet, **4.6× smaller**. Clean tables use **Delta Lake** for ACID overwrites (readers never see half-written data), schema enforcement, and **time travel** to earlier versions.
 
-**Verify installations:**
-```bash
-docker --version
-docker compose version
-```
+**Median imputation plus a completeness column.** The original version filled missing numbers with `0`. With 62% of rows incomplete, that would make thousands of applicants look like they have zero income or a zero credit score, and skew every average downstream. The median is robust to outliers, and `missing_value_count` lets analysts and models filter or weight incomplete rows instead of being misled.
 
----
+**Infrastructure as code, no manual steps.** Buckets are created by `minio-init`, and the NiFi flow is built by a Python script through the REST API rather than an XML template imported by hand. The stack is the same on every machine and in CI.
 
-## 🚀 Quick Start
+**MinIO built from source.** MinIO no longer publishes its official images to Docker Hub, so any `minio/minio` image reference is now broken. `minio/Dockerfile` builds pinned official MinIO releases from MinIO's own source code with Go, so the stack stays reproducible without trusting a third-party image.
 
-### Step 1: Clone Repository
-```bash
-git clone https://github.com/crypticwisdom/nifi-minio-spark-etl.git
-cd nifi-minio-spark-etl
-```
+**ListFile + FetchFile, with dead-letter handling.** Each file is ingested exactly once (ListFile keeps state), source files are never deleted, and failures are kept in `data/dead-letter/` instead of being dropped silently.
 
-### Step 2: Build & Start Services
-```bash
-docker compose build
-docker compose up -d
-```
-
-⏱️ **Expected Build Time:** 25-30 minutes (first time only)
-
-### Step 3: Verify Services
-```bash
-docker compose ps
-```
-
-All services should show status as `Up`.
-
-### Step 4: Access Web Interfaces
-
-| Service | URL | Credentials |
-|---------|-----|-------------|
-| **NiFi UI** | http://localhost:8443 | - |
-| **Spark Master** | http://localhost:8080 | - |
-| **MinIO Console** | http://localhost:9010 | minioadmin / minioadmin |
+**One file per partition.** Spark writes one file per `shuffle.partitions` task by default. Repartitioning by `risk_rating` before the write avoids the **small-files problem**, which hurts query performance on object storage.
 
 ---
 
-## 📋 Detailed Setup Guide
+## ⚖️ Trade-offs
 
-### 1. MinIO Configuration
-
-**Access MinIO Console:** http://localhost:9010
-
-**Login credentials:**
-```
-Username: minioadmin
-Password: minioadmin
-```
-
-**Create Required Buckets:**
-
-1. Click **"Buckets"** in left sidebar
-2. Click **"Create Bucket"**
-3. Create bucket: `raw-zone`
-4. Click **"Create Bucket"** again
-5. Create bucket: `clean-zone`
-
-![MINIO Buckets](./assets/buckets.png)
-
-**Bucket Purpose:**
-- `raw-zone`: Stores Parquet files from NiFi ingestion
-- `clean-zone`: Stores processed data from Spark jobs
-
-### 2. Add Sample Data
-
-Place your CSV file in the input directory:
-
-```bash
-# Create input directory if it doesn't exist
-mkdir -p data/input
-
-# Copy your CSV file
-cp your-data.csv data/input/
-```
-
-The `data/input` directory is mounted to NiFi and will be monitored automatically.
+| Choice | Benefit | Cost / limitation |
+|---|---|---|
+| Full overwrite of the clean tables | Simple and always consistent with raw | Reprocesses everything. Use incremental `MERGE` at scale (see below). |
+| Median imputation | Robust, keeps rows usable | Shrinks variance. Model-based imputation could be more accurate. |
+| Schema inferred from CSV in NiFi | Zero configuration | Types can drift if a file looks different. Production would pin the schema or use a registry. |
+| Partition by `risk_rating` | Fast filtered reads for risk analysis | Low cardinality. Real data would usually partition by date. |
+| Single Spark worker, default resources | Runs on a laptop | Not tuned. Executor memory, cores and shuffle partitions should match the data volume. |
+| Default MinIO credentials in compose | Zero-friction demo | Production needs secrets management, TLS and least-privilege IAM policies per service. |
 
 ---
 
-## ⚙️ NiFi Configuration
+## 📈 How it would scale
 
-### Option A: Import Pre-configured Template (Recommended)
-
-**Step 1: Access NiFi UI**
-- Navigate to http://localhost:8443
-- Wait for NiFi to fully initialize (may take 2-3 minutes)
-
-![NIFI Home](./assets/nifi-home.png)
-
-**Step 2: Upload Template**
-1. Right-click on the canvas
-2. Select **"Upload Template"**
-3. Click **"Select Template"**
-4. Navigate to: `./CSV-Extraction_ingestion_Layer_.xml`
-5. Click **"Upload"**
-
-**Step 3: Add Template to Canvas**
-1. Drag the **Template icon** (📄) from the top toolbar onto canvas
-2. Select **"CSV-Extraction_ingestion_Layer"**
-3. Click **"Add"**
-
-**Step 4: Configure Controller Services**
-1. Right-click on canvas → **"Configure"**
-2. Go to **"Controller Services"** tab
-3. Enable the following services (click ⚡ icon):
-   - **CSVReader**
-   - **ParquetRecordSetWriter**
-
-**Step 5: Start the Flow**
-1. Select all processors (Ctrl+A or Cmd+A)
-2. Right-click → **"Start"**
-
-### Option B: Manual Processor Configuration
-
-If you prefer to build the flow manually:
-
-#### 1️⃣ ListFile Processor
-
-**Purpose:** Monitors directory for new CSV files
-
-**Configuration:**
-```
-Scheduling:
-  Run Schedule: 10 sec
-
-Properties:
-  Input Directory: /data/input
-  File Filter: .*\.csv
-  Recurse Subdirectories: false
-  Minimum File Age: 0 sec
-  Maximum File Age: (leave empty)
-```
-
-#### 2️⃣ FetchFile Processor
-
-**Purpose:** Reads file content into FlowFile
-
-**Configuration:**
-```
-Scheduling:
-  Run Schedule: 0 sec (timer driven)
-
-Properties:
-  File to Fetch: ${absolute.path}/${filename}
-  Completion Strategy: None
-```
-
-**Connection:**
-- Connect `ListFile` → `FetchFile` (success relationship)
-
-#### 3️⃣ ConvertRecord Processor
-
-**Purpose:** Converts CSV to Parquet format
-
-**Configuration:**
-```
-Scheduling:
-  Run Schedule: 0 sec
-
-Properties:
-  Record Reader: CSVReader
-  Record Writer: ParquetRecordSetWriter
-```
-
-**Controller Services Setup:**
-
-**CSVReader:**
-```
-Schema Access Strategy: Infer Schema
-Treat First Line as Header: true
-CSV Format: Custom Format
-Value Separator: ,
-Skip Header Line: false
-Quote Character: "
-Escape Character: \
-Comment Marker: (none)
-Trim Fields: true
-```
-
-**ParquetRecordSetWriter:**
-```
-Schema Write Strategy: Embed Avro Schema
-Schema Access Strategy: Inherit Record Schema
-Compression Type: SNAPPY
-```
-
-**Enable Both Services:**
-1. Click ⚡ icon next to each service
-2. Click **"Enable"**
-
-**Connection:**
-- Connect `FetchFile` → `ConvertRecord` (success relationship)
-
-#### 4️⃣ PutS3Object Processor
-
-**Purpose:** Uploads Parquet to MinIO
-
-**Configuration:**
-```
-Scheduling:
-  Run Schedule: 0 sec
-
-Properties:
-  Bucket: raw-zone
-  Object Key: ${filename}.parquet
-  
-  Region: us-east-1
-  Endpoint Override URL: http://minio:9000
-  
-  Access Key ID: minioadmin
-  Secret Access Key: minioadmin
-  
-  Signer Override: S3SignerType
-  Use Path Style Access: true
-```
-
-**Connection:**
-- Connect `ConvertRecord` → `PutS3Object` (success relationship)
-
-#### Auto-terminate Relationships
-
-For clean flow management, auto-terminate unused relationships:
-
-**ConvertRecord:**
-- Auto-terminate: failure
-
-**PutS3Object:**
-- Auto-terminate: failure, success
-
-![NIFI Processors](./assets/nifi-screenshot.png)
----
-
-## ⚡ Spark Processing
-
-### Method 1: Process Parquet from MinIO (Standard Pipeline)
-
-After NiFi ingests data into `raw-zone`:
-
-**Step 1: Enter Spark Container**
-```bash
-docker exec -it pyspark-client bash
-```
-
-**Step 2: Run Processing Script**
-```bash
-spark-submit --master spark://spark-master:7077 processor.py
-```
-
-**What This Does:**
-- Reads Parquet files from MinIO (`s3a://raw-zone/`)
-- Cleans and normalizes data
-- Handles missing values
-- Computes derived fields
-- Writes output to MinIO (`s3a://clean-zone/`)
-
-### Method 2: Process CSV Directly (Fallback Option)
-
-Skip NiFi and process CSV directly with Spark:
-
-**Step 1: Enter Spark Container**
-```bash
-docker exec -it pyspark-client bash
-```
-
-**Step 2: Run CSV Processing Script**
-```bash
-spark-submit --master spark://spark-master:7077 process-csv.py
-```
-
-**Use Case:** Ideal for testing or when NiFi configuration is problematic.
-
-### Monitoring Spark Jobs
-
-**Spark Master UI:** http://localhost:8080
-- View active/completed applications
-- Monitor worker status
-- Check resource allocation
-
-**Job Execution Logs:**
-```bash
-docker logs pyspark-client
-```
+| Pressure | Change |
+|---|---|
+| **More data** | Add Spark workers or move the job to Kubernetes, EMR or Databricks. Tune `spark.sql.shuffle.partitions`, enable AQE, and partition the clean tables by date. |
+| **Incremental loads** | Process only new `ingest_date` partitions and upsert with Delta `MERGE INTO` on a business key. Run `OPTIMIZE` and `VACUUM` regularly to compact files and remove old versions. |
+| **Higher ingest rates** | Run a NiFi cluster (ListFile on the primary node, load-balanced FetchFile), or switch to streaming: NiFi → Kafka → **Spark Structured Streaming** or Flink → Delta. |
+| **Orchestration** | Schedule and monitor `processor.py` with **Airflow** (or Dagster), with retries, SLAs and alerting. Trigger it from NiFi or MinIO bucket notifications. |
+| **Data quality** | Add expectations (Great Expectations, Soda, or Delta constraints) between the raw and clean zones. Quarantine failing records instead of loading them. |
+| **Serving** | Query the clean zone with **Trino** or DuckDB, register the tables in a catalog (Hive Metastore, Unity Catalog, Glue), and connect a BI tool. |
+| **Cloud** | Replace MinIO with S3, GCS or ADLS. Only the endpoint and credentials change, because the code already uses the S3 API. |
 
 ---
 
-## 📁 Project Structure
+## 🗂️ Project structure
 
 ```
-nifi-minio-spark-etl/
-│
-├── docker-compose.yml              # Service orchestration
-├── Dockerfile                      # NiFi container configuration
-├── CSV-Extraction_Ingestion_Layer_.xml  # NiFi template
-│
+nifi-spark-minio-etl/
+├── docker-compose.yaml          # whole stack: minio, nifi, spark, init jobs
+├── Dockerfile                   # Spark image + S3A and Delta Lake jars
+├── minio/Dockerfile             # pinned MinIO + mc built from official source
+├── scripts/
+│   ├── create_buckets.sh        # raw-zone / clean-zone
+│   └── deploy_flow.py           # NiFi flow as code (REST API, stdlib only)
 ├── spark-scripts/
-│   ├── Dockerfile                  # Spark container configuration
-│   ├── processor.py                # Processes Parquet from MinIO
-│   └── process-csv.py              # Direct CSV processing (fallback)
-│
+│   └── processor.py             # raw zone → Delta tables in the clean zone
+├── nifi-templates/
+│   └── csv-to-raw-zone.flow.json  # exported flow definition for manual import
+├── jars/                        # hadoop-aws, delta-core, delta-storage
 ├── data/
-│   └── input/                      # Place CSV files here
-│
-├── nifi/
-│   └── nifi_data/                  # NiFi persistent data
-│
-├── minio/
-│   └── minio_data/                 # MinIO persistent storage
-│
-└── assets/
-    ├── docker-build.png
-    ├── buckets.png
-    ├── nifi-screenshot.png
-    └── ingested.png
+│   ├── input/                   # landing zone (read-only to NiFi)
+│   └── dead-letter/             # failed files
+└── docs/                        # screenshots
 ```
 
 ---
 
 ## 🔍 Troubleshooting
 
-### Common Issues
-
-**Issue: NiFi UI not accessible**
-```bash
-# Check NiFi logs
-docker logs nifi
-
-# Wait for initialization (can take 2-3 minutes)
-# Look for: "NiFi has started. The UI is available"
-```
-
-**Issue: MinIO buckets not visible**
-```bash
-# Restart MinIO container
-docker compose restart minio
-
-# Verify bucket creation
-docker exec minio mc ls local/
-```
-
-**Issue: Spark job fails with S3A errors**
-```bash
-# Verify MinIO is accessible from Spark
-docker exec pyspark-client curl http://minio:9000
-
-# Check S3A configuration in processor.py
-# Ensure credentials match MinIO (minioadmin/minioadmin)
-```
-
-**Issue: NiFi processors showing warnings**
-```
-# Common fix: Enable Controller Services
-1. Right-click canvas → Configure
-2. Controller Services tab
-3. Enable CSVReader and ParquetRecordSetWriter
-```
-
-### Viewing Logs
-
-```bash
-# All services
-docker compose logs -f
-
-# Specific service
-docker compose logs -f nifi
-docker compose logs -f spark-master
-docker compose logs -f minio
-
-# Last 100 lines
-docker compose logs --tail=100 nifi
-```
-
-### Resetting the Environment
-
-```bash
-# Stop all services
-docker compose down
-
-# Remove volumes (CAUTION: deletes all data)
-docker compose down -v
-
-# Rebuild and restart
-docker compose build --no-cache
-docker compose up -d
-```
+| Symptom | Fix |
+|---|---|
+| `spark-job` prints *"waiting for NiFi"* | Normal for the first minute. If it persists, check `docker compose logs flow-deployer` and the NiFi bulletin board. |
+| Spark build fails while downloading the AWS SDK | Use a Maven mirror: `docker compose build --build-arg MAVEN_REPO=https://<your-mirror>/maven2`. |
+| `File ... does not exist` with `--source csv` | Executors run on `spark-worker`, so any local path must be mounted there too (it is, for `data/input`). |
+| Want to ingest a file again | ListFile remembers files it has seen. Rename or touch the file, or run `docker compose down -v`. |
 
 ---
 
-## 🎓 Learning Outcomes
-
-This project demonstrates:
-
-✅ **Production-grade ingestion patterns** with Apache NiFi  
-✅ **S3-compatible data lake architecture** using MinIO  
-✅ **Optimized analytics storage** with Parquet format  
-✅ **Distributed data processing** with Apache Spark  
-✅ **Containerized microservices** with Docker Compose  
-✅ **Separation of concerns** in ETL design  
-✅ **Real-world data engineering workflows**  
-
----
-
-## 📝 Next Steps
-
-After running the pipeline:
-
-1. **Verify data in MinIO:**
-   - Check `raw-zone` bucket for Parquet files
-   - Check `clean-zone` bucket for processed data
-
-2. **Explore Spark transformations:**
-   - Modify `processor.py` for custom logic
-   - Add new data quality checks
-   - Implement additional aggregations
-
-3. **Scale the pipeline:**
-   - Add more Spark workers in `docker-compose.yml`
-   - Process larger datasets
-   - Implement partitioning strategies
-
----
-
-## 📧 Support
-
-For issues or questions:
-- **GitHub Issues:** https://github.com/crypticwisdom/nifi-spark-minio-etl/issues
-- **Documentation:** This README
-- **Logs:** `docker compose logs [service-name]`
-
----
-
-**Built with ❤️ for demonstrating modern data engineering**
+<sub>Built by <a href="https://github.com/crypticwisdom">Wisdom Nwachukwu Ndubuisi</a> · Senior Data Engineer</sub>

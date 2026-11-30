@@ -1,87 +1,109 @@
+# One-command stack: docker compose up -d --build
+#   minio           -> S3-compatible data lake (API :9000, console http://localhost:9001)
+#   minio-init      -> creates raw-zone and clean-zone buckets, then exits
+#   nifi            -> ingestion (UI: http://localhost:8080/nifi)
+#   flow-deployer   -> deploys and starts the NiFi flow via REST API, then exits
+#   spark-master/worker -> Spark standalone cluster (UI: http://localhost:8081)
+#   spark-job       -> raw-zone Parquet -> clean-zone Delta tables, then exits
+
+x-spark: &spark
+  build: .
+  image: nifi-spark-minio-etl/spark:3.4.0
+  environment:
+    MINIO_ENDPOINT: http://minio:9000
+    MINIO_ACCESS_KEY: minioadmin
+    MINIO_SECRET_KEY: minioadmin
+  networks: [lake]
+
 services:
-  spark-master:
-    build:
-      context: .  # Where Dockerfile lives
-      dockerfile: Dockerfile
-    container_name: spark-master
-    command: /opt/spark/bin/spark-class org.apache.spark.deploy.master.Master
+  minio:
+    build: ./minio
+    image: nifi-spark-minio-etl/minio:2025-04-22
+    command: server /data --console-address ":9001"
     ports:
-      - "8080:8080"  # Spark Web UI
-      - "7077:7077"  # Spark Master Port
-    environment:
-      - SPARK_MODE=master
-    networks:
-      - etl_network1
-
-  spark-worker-1:
-    build:
-      context: .
-      dockerfile: Dockerfile
-    container_name: spark-worker-1
-    command: /opt/spark/bin/spark-class org.apache.spark.deploy.worker.Worker spark://spark-master:7077
-    ports:
-      - "8083:8081"  # Spark Worker Web UI (worker default is 8081)
-    environment:
-      - SPARK_MODE=worker
-    depends_on:
-      - spark-master
-    networks:
-      - etl_network1
-
-  pyspark-executor-container:
-    build:
-      context: .
-      dockerfile: Dockerfile
-    container_name: python-container
-    working_dir: /opt/spark/work-dir
-    command: tail -f /dev/null  # Keeps the container running for debugging/execution
-    volumes:
-      - ./spark-scripts:/opt/spark/work-dir:rw  # Mount the local directory to the container
-      - ./data/input:/data/input
-    depends_on:
-      - spark-master
-    networks:
-      - etl_network1
-
-  nifi-service:
-    image: apache/nifi:1.23.2
-    container_name: nifi-service
-    ports:
-      - "8443:8080"
-    environment:
-      NIFI_WEB_HTTP_PORT: 8080
-      NIFI_JVM_HEAP_INIT: 2g
-      NIFI_JVM_HEAP_MAX: 3g
-    volumes:
-      - nifi_data:/opt/nifi/nifi-current/logs
-      - ./data/input:/data/input
-    networks:
-      - etl_network1
-
-  minio-service:
-    image: minio/minio:RELEASE.2023-05-27T05-56-19Z
-    container_name: minio-service
-    ports:
-      - "9010:9010"
-      - "9011:9011"
+      - "9000:9000"   # S3 API
+      - "9001:9001"   # web console
     environment:
       MINIO_ROOT_USER: minioadmin
       MINIO_ROOT_PASSWORD: minioadmin
-    command: server /data --console-address ":9010"
-    healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:9010/minio/health/live"]
-      interval: 30s
-      timeout: 20s
-      retries: 3
     volumes:
       - minio_data:/data
-    networks:
-      - etl_network1
+    networks: [lake]
+
+  minio-init:
+    image: nifi-spark-minio-etl/minio:2025-04-22
+    depends_on: [minio]
+    entrypoint: ["/bin/sh", "/scripts/create_buckets.sh"]
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin
+    volumes:
+      - ./scripts:/scripts:ro
+    restart: "no"
+    networks: [lake]
+
+  nifi:
+    image: apache/nifi:1.23.2
+    ports:
+      - "8080:8080"
+    environment:
+      NIFI_WEB_HTTP_PORT: 8080
+      NIFI_JVM_HEAP_INIT: 1g
+      NIFI_JVM_HEAP_MAX: 2g
+    volumes:
+      - ./data/input:/data/input:ro          # drop CSV files here
+      - ./data/dead-letter:/data/dead-letter # files that failed any step
+    networks: [lake]
+
+  flow-deployer:
+    image: python:3.13-slim
+    depends_on:
+      nifi:
+        condition: service_started
+      minio-init:
+        condition: service_completed_successfully
+    environment:
+      NIFI_URL: http://nifi:8080/nifi-api
+      S3_ENDPOINT: http://minio:9000
+      S3_ACCESS_KEY: minioadmin
+      S3_SECRET_KEY: minioadmin
+    volumes:
+      - ./scripts:/scripts:ro
+    command: ["python", "-u", "/scripts/deploy_flow.py"]
+    restart: "no"
+    networks: [lake]
+
+  spark-master:
+    <<: *spark
+    command: /opt/spark/bin/spark-class org.apache.spark.deploy.master.Master
+    ports:
+      - "8081:8080"   # Spark master UI
+      - "7077:7077"
+
+  spark-worker:
+    <<: *spark
+    command: /opt/spark/bin/spark-class org.apache.spark.deploy.worker.Worker spark://spark-master:7077
+    depends_on: [spark-master]
+    volumes:
+      - ./data/input:/data/input:ro   # executors run here, so local paths must exist here too
+
+  spark-job:
+    <<: *spark
+    depends_on:
+      spark-worker:
+        condition: service_started
+      flow-deployer:
+        condition: service_completed_successfully
+    volumes:
+      - ./spark-scripts:/opt/spark/work-dir:ro
+      - ./data/input:/data/input:ro
+    command: >
+      /opt/spark/bin/spark-submit --master spark://spark-master:7077
+      --conf spark.jars.ivy=/tmp/.ivy /opt/spark/work-dir/processor.py
+    restart: "no"
 
 networks:
-  etl_network1:
-    driver: bridge
+  lake:
 
 volumes:
-  nifi_data:
   minio_data:
